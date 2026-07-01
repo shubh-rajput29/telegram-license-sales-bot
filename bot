@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")"
+
+MAIN_SCRIPT="shubh.py"
+WORKER_SCRIPT="auto_verify_service.py"
+PID_DIR="pids"
+LOG_DIR="logs"
+DB_DIR="db"
+UPLOAD_DIR="uploads"
+MAIN_PID_FILE="$PID_DIR/shubh.pid"
+WORKER_PID_FILE="$PID_DIR/auto_verify.pid"
+MAIN_LOG="$LOG_DIR/shubh.out.log"
+WORKER_LOG="$LOG_DIR/auto_verify_service.log"
+
+find_python() {
+  if [ -x ".venv/bin/python3" ]; then
+    printf '%s\n' ".venv/bin/python3"
+  elif [ -x "venv/bin/python3" ]; then
+    printf '%s\n' "venv/bin/python3"
+  else
+    printf '%s\n' "python3"
+  fi
+}
+
+PYTHON_BIN="$(find_python)"
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  ./bot start             Start bot and auto-verifier in the background
+  ./bot stop              Stop bot and auto-verifier
+  ./bot restart           Restart both services
+  ./bot status            Show service status
+  ./bot logs              Follow runtime logs
+  ./bot check             Run compile and database schema checks
+  ./bot start-foreground  Start worker in background and bot in foreground
+USAGE
+}
+
+ensure_runtime_dirs() {
+  mkdir -p "$LOG_DIR" "$PID_DIR" "$DB_DIR" "$UPLOAD_DIR"
+}
+
+load_env() {
+  if [ ! -f ".env" ]; then
+    echo "Missing .env. Copy .env.example to .env and fill in the required values."
+    exit 1
+  fi
+
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
+}
+
+validate_env() {
+  local missing=0
+
+  if [ -z "${BOT_TOKEN:-}" ]; then
+    echo "BOT_TOKEN is missing in .env"
+    missing=1
+  fi
+
+  if [ -z "${USER_TOKEN:-}" ]; then
+    echo "USER_TOKEN is missing in .env"
+    missing=1
+  fi
+
+  if [ -z "${ADMIN_IDS:-}" ]; then
+    echo "ADMIN_IDS is missing in .env"
+    missing=1
+  fi
+
+  if [ "$missing" -ne 0 ]; then
+    exit 1
+  fi
+}
+
+bootstrap_database() {
+  if [ ! -f "$DB_DIR/database.db" ] && [ -f "$DB_DIR/schema.sql" ]; then
+    echo "Creating $DB_DIR/database.db from $DB_DIR/schema.sql"
+    "$PYTHON_BIN" - <<'PYDB'
+import sqlite3
+from pathlib import Path
+
+schema = Path("db/schema.sql").read_text()
+conn = sqlite3.connect("db/database.db")
+conn.executescript(schema)
+conn.close()
+PYDB
+  fi
+}
+
+pid_is_running() {
+  local pid="${1:-}"
+  [ -n "$pid" ] && kill -0 "$pid" >/dev/null 2>&1
+}
+
+read_pid() {
+  local pid_file="$1"
+  if [ -f "$pid_file" ]; then
+    tr -cd '0-9' < "$pid_file"
+  fi
+}
+
+cleanup_stale_pid() {
+  local name="$1"
+  local pid_file="$2"
+  local pid
+  pid="$(read_pid "$pid_file" || true)"
+
+  if [ -n "$pid" ] && ! pid_is_running "$pid"; then
+    echo "Removing stale $name PID file ($pid)"
+    rm -f "$pid_file"
+  fi
+}
+
+service_status() {
+  local name="$1"
+  local pid_file="$2"
+  local pid
+  pid="$(read_pid "$pid_file" || true)"
+
+  if pid_is_running "$pid"; then
+    echo "$name: running (pid $pid)"
+  else
+    echo "$name: stopped"
+  fi
+}
+
+start_worker() {
+  cleanup_stale_pid "auto-verifier" "$WORKER_PID_FILE"
+  local pid
+  pid="$(read_pid "$WORKER_PID_FILE" || true)"
+
+  if pid_is_running "$pid"; then
+    echo "Auto-verifier already running (pid $pid)"
+    return
+  fi
+
+  echo "Starting auto-verifier..."
+  nohup "$PYTHON_BIN" "$WORKER_SCRIPT" > "$WORKER_LOG" 2>&1 &
+  echo "$!" > "$WORKER_PID_FILE"
+}
+
+start_main_background() {
+  cleanup_stale_pid "bot" "$MAIN_PID_FILE"
+  local pid
+  pid="$(read_pid "$MAIN_PID_FILE" || true)"
+
+  if pid_is_running "$pid"; then
+    echo "Bot already running (pid $pid)"
+    return
+  fi
+
+  echo "Starting Telegram bot..."
+  nohup "$PYTHON_BIN" "$MAIN_SCRIPT" > "$MAIN_LOG" 2>&1 &
+  sleep 1
+
+  pid="$(read_pid "$MAIN_PID_FILE" || true)"
+  if pid_is_running "$pid"; then
+    echo "Bot started (pid $pid)"
+  else
+    echo "Bot process did not stay running. Check $MAIN_LOG and logs/shubh.log."
+    exit 1
+  fi
+}
+
+stop_by_pid_file() {
+  local name="$1"
+  local pid_file="$2"
+  local pid
+  pid="$(read_pid "$pid_file" || true)"
+
+  if ! pid_is_running "$pid"; then
+    rm -f "$pid_file"
+    echo "$name is not running"
+    return
+  fi
+
+  echo "Stopping $name (pid $pid)..."
+  kill "$pid" >/dev/null 2>&1 || true
+
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    if ! pid_is_running "$pid"; then
+      rm -f "$pid_file"
+      echo "$name stopped"
+      return
+    fi
+    sleep 1
+  done
+
+  echo "$name did not stop in time; forcing shutdown"
+  kill -9 "$pid" >/dev/null 2>&1 || true
+  rm -f "$pid_file"
+}
+
+start_services() {
+  ensure_runtime_dirs
+  load_env
+  validate_env
+  bootstrap_database
+  start_worker
+  start_main_background
+  service_status "Bot" "$MAIN_PID_FILE"
+  service_status "Auto-verifier" "$WORKER_PID_FILE"
+}
+
+stop_services() {
+  ensure_runtime_dirs
+  stop_by_pid_file "Bot" "$MAIN_PID_FILE"
+  stop_by_pid_file "Auto-verifier" "$WORKER_PID_FILE"
+}
+
+restart_services() {
+  stop_services
+  start_services
+}
+
+status_services() {
+  ensure_runtime_dirs
+  cleanup_stale_pid "bot" "$MAIN_PID_FILE"
+  cleanup_stale_pid "auto-verifier" "$WORKER_PID_FILE"
+  service_status "Bot" "$MAIN_PID_FILE"
+  service_status "Auto-verifier" "$WORKER_PID_FILE"
+}
+
+follow_logs() {
+  ensure_runtime_dirs
+  touch "$MAIN_LOG" "$WORKER_LOG"
+  tail -n 80 -f "$MAIN_LOG" "$WORKER_LOG"
+}
+
+run_checks() {
+  "$PYTHON_BIN" -m compileall -q .
+  "$PYTHON_BIN" - <<'PYCHECK'
+import sqlite3
+import tempfile
+from pathlib import Path
+
+tmp = tempfile.NamedTemporaryFile(delete=True)
+conn = sqlite3.connect(tmp.name)
+conn.executescript(Path("db/schema.sql").read_text())
+tables = conn.execute("select count(*) from sqlite_master where type='table'").fetchone()[0]
+indexes = conn.execute("select count(*) from sqlite_master where type='index' and name not like 'sqlite_%'").fetchone()[0]
+triggers = conn.execute("select count(*) from sqlite_master where type='trigger'").fetchone()[0]
+conn.close()
+print(f"Checks passed: Python compile ok; schema ok ({tables} tables, {indexes} indexes, {triggers} trigger).")
+PYCHECK
+}
+
+start_foreground() {
+  ensure_runtime_dirs
+  load_env
+  validate_env
+  bootstrap_database
+  start_worker
+  trap 'stop_by_pid_file "Auto-verifier" "$WORKER_PID_FILE"' EXIT
+  "$PYTHON_BIN" "$MAIN_SCRIPT"
+}
+
+case "${1:-}" in
+  start)
+    start_services
+    ;;
+  stop)
+    stop_services
+    ;;
+  restart)
+    restart_services
+    ;;
+  status)
+    status_services
+    ;;
+  logs)
+    follow_logs
+    ;;
+  check)
+    run_checks
+    ;;
+  start-foreground)
+    start_foreground
+    ;;
+  -h|--help|help|"")
+    usage
+    ;;
+  *)
+    echo "Unknown command: $1"
+    usage
+    exit 1
+    ;;
+esac

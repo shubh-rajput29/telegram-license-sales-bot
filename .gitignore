@@ -1,0 +1,61 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+bot_session*
+telethon_session*
+license_handler_session*
+bot_forwarder_session*
+secrets.json
+credentials.json
+*.key
+*.pem
+
+# Runtime data
+logs/
+pids/
+uploads/
+*.log
+*.pid
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+myenv/
+proxyenv/
+ENV/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local/private backups
+*_private_backup_*/
